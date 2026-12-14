@@ -1,0 +1,37 @@
+﻿TABLERO DE CONTROL DE SITIOS - COMO USARLO
+==========================================
+
+PRIMERA VEZ
+1. Copia todo el contenido de esta carpeta en:
+   ...\CLARO DIAS\2026\control-sitios-rf4
+   (reemplaza los archivos que ya existan; puedes borrar el "gitignore" sin punto).
+2. Abre una ventana de cmd en esa carpeta (escribe cmd en la barra de direcciones
+   del Explorador y presiona Enter) y ejecuta:
+       pip install -r requirements.txt
+3. Doble clic en Iniciar_servidor.bat.
+4. En la pestana "General BSS" debe aparecer debajo del titulo:
+       Fuente: Carpeta del PC · Control_Proyecto_modernización_W51.xlsx
+
+CADA SEMANA
+- Guarda el Excel nuevo (W52, W53...) en Archivos\General y presiona F5 en el
+  navegador. No hace falta borrar los anteriores ni reiniciar: se usa el mas reciente.
+- El nombre debe empezar por "Control_Proyecto_moderni".
+
+UMBRELLA Y PRODUCCION
+- Mientras sus carpetas esten vacias, esas pestanas siguen leyendo el Google Sheet.
+
+QUE ES CADA ARCHIVO
+- app.py                 El tablero.
+- agente_config.json     Donde busca los archivos (rutas dentro de Archivos\).
+                         No se sube a Git.
+- Iniciar_servidor.bat   Arranca el tablero y el tunel de ngrok.
+- requirements.txt       Librerias de Python.
+- .gitignore             Evita subir agente_config.json a Git.
+- agente_pc.py           Solo si algun dia el tablero corre en Streamlit Cloud.
+                         Con el .bat en tu PC NO se usa.
+
+SUBIR CAMBIOS A GIT
+    git add app.py requirements.txt .gitignore Iniciar_servidor.bat LEEME.txt
+    git commit -m "Leer archivos desde la carpeta Archivos"
+    git push
+(Archivos\ con los Excel es opcional subirlo.)

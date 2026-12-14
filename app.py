@@ -1,5 +1,18 @@
+import base64
+import glob
+import io
+import json
+import os
 import re
+import time
+import unicodedata
+import urllib.error
+import urllib.request
+import uuid
 from datetime import datetime
+from pathlib import Path
+from zoneinfo import ZoneInfo
+
 import pandas as pd
 import streamlit as st
 import plotly.express as px
@@ -95,28 +108,357 @@ def render_tarjeta_metrica(label, value, bg_color, border_color, text_color):
 st.title("📡 Tablero de Control de Sitios")
 
 # ==========================================
-# CONFIGURACIÓN DE URLS Y CONTRASEÑA
+# CONFIGURACIÓN
 # ==========================================
-SHEET_URL_GENERAL = st.secrets.get(
+def _secreto(nombre, defecto=None):
+    """Lee un secreto de Streamlit (secrets.toml / Streamlit Cloud) o, si no hay, una variable de entorno."""
+    try:
+        v = st.secrets.get(nombre)
+        if v:
+            return v
+    except Exception:  # noqa: BLE001  (no hay secrets.toml)
+        pass
+    return os.environ.get(nombre) or defecto
+
+
+# Respaldo: las hojas de Google Sheets publicadas como CSV (se usan solo si no hay archivos)
+SHEET_URL_GENERAL = _secreto(
     "SHEET_URL_GENERAL",
     "https://docs.google.com/spreadsheets/d/e/2PACX-1vQliAhmZ9J0AnBghSj6yqLMWnjIDypEAZJ73ayyr9Z91uBa5zzsv1sf3RE2OtvEGz4j8R0o0y_YY9sj/pub?output=csv",
 )
-SHEET_URL_UMBRELLA = st.secrets.get(
+SHEET_URL_UMBRELLA = _secreto(
     "SHEET_URL_UMBRELLA",
     "https://docs.google.com/spreadsheets/d/e/2PACX-1vQliAhmZ9J0AnBghSj6yqLMWnjIDypEAZJ73ayyr9Z91uBa5zzsv1sf3RE2OtvEGz4j8R0o0y_YY9sj/pub?gid=644478638&single=true&output=csv",
 )
-
-SHEET_URL_PRODUCCION = st.secrets.get(
+SHEET_URL_PRODUCCION = _secreto(
     "SHEET_URL_PRODUCCION",
-    "https://docs.google.com/spreadsheets/d/e/2PACX-1vQliAhmZ9J0AnBghSj6yqLMWnjIDypEAZJ73ayyr9Z91uBa5zzsv1sf3RE2OtvEGz4j8R0o0y_YY9sj/pub?gid=1678812165&single=true&output=csv"
+    "https://docs.google.com/spreadsheets/d/e/2PACX-1vQliAhmZ9J0AnBghSj6yqLMWnjIDypEAZJ73ayyr9Z91uBa5zzsv1sf3RE2OtvEGz4j8R0o0y_YY9sj/pub?gid=1678812165&single=true&output=csv",
 )
 
-PASSWORD_CORRECTA = st.secrets.get("SYNC_PASSWORD", "admin123")
+PASSWORD_CORRECTA = _secreto("SYNC_PASSWORD", "admin123")
 
 
-@st.cache_data(ttl=60)
-def cargar_datos(url):
+# ==========================================
+# ORIGEN DE LOS DATOS
+# ==========================================
+# Cada pestaña lee su archivo en este orden:
+#   1) Carpeta del computador: si junto a app.py está agente_config.json (el mismo del agente),
+#      se toma el archivo más reciente de cada ruta. Sirve cuando la app corre en el PC (.bat + ngrok).
+#   2) GitHub (rama «datos»): los archivos que sube agente_pc.py. Sirve en Streamlit Cloud.
+#   3) Google Sheets publicado como CSV, como antes, si no hay ninguno de los anteriores.
+AQUI = Path(__file__).resolve().parent
+CONFIG_AGENTE = AQUI / "agente_config.json"
+RUTA_GH = "datos_publicados"
+ZONA = ZoneInfo("America/Bogota")
+
+FUENTES = {
+    "general": {"etiqueta": "General BSS", "url": SHEET_URL_GENERAL,
+                "requeridas": ("Site Name", "Integracion"),
+                # El Excel «Control_Proyecto_modernización_Wxx» (hoja Data) trae «ESTADO» en vez de «Estado Macro»
+                "renombrar": {"ESTADO": "Estado Macro"}},
+    "umbrella": {"etiqueta": "Umbrella (rechazados)", "url": SHEET_URL_UMBRELLA,
+                 "requeridas": ("Estado",)},
+    "produccion": {"etiqueta": "Producción (PlanBSS)", "url": SHEET_URL_PRODUCCION,
+                   "requeridas": ("Fecha InSrv",)},
+}
+
+MENSAJE_CIFRADO = ("El archivo está protegido (contraseña o etiqueta de confidencialidad) y la app no "
+                   "puede abrirlo. Quítale la protección en Excel o guarda las hojas en un libro nuevo.")
+
+
+def _plano(t) -> str:
+    """Minúsculas, sin tildes y sin espacios repetidos (para comparar nombres de columnas)."""
+    s = unicodedata.normalize("NFKD", str(t))
+    return " ".join("".join(ch for ch in s if not unicodedata.combining(ch)).lower().split())
+
+
+def _decodificar(contenido: bytes) -> str:
+    for enc in ("utf-8-sig", "latin-1"):
+        try:
+            return contenido.decode(enc)
+        except UnicodeDecodeError:
+            continue
+    return contenido.decode("utf-8", errors="ignore")
+
+
+def a_fecha(serie):
+    """Convierte a fecha: celdas de Excel ya son fechas; el texto se lee como día/mes/año."""
+    return pd.to_datetime(serie, dayfirst=True, errors="coerce", format="mixed")
+
+
+def tipo_contenido(contenido: bytes) -> str:
+    """Detecta el formato por el contenido, no por la extensión (muchos .xls de los sistemas
+    internos son en realidad tablas HTML)."""
+    if contenido[:4] == b"PK\x03\x04":
+        return "xlsx"
+    if contenido[:4] == b"\xd0\xcf\x11\xe0":
+        if (b"E\x00n\x00c\x00r\x00y\x00p\x00t\x00e\x00d\x00P\x00a\x00c\x00k\x00a\x00g\x00e\x00" in contenido
+                or b"D\x00R\x00M\x00E\x00n\x00c\x00r\x00y\x00p\x00t\x00e\x00d\x00" in contenido):
+            return "cifrado"
+        return "xls"
+    muestra = _decodificar(contenido[:200000]).lower()
+    return "html" if ("<table" in muestra or "<html" in muestra) else "csv"
+
+
+def _con_encabezado(crudo: pd.DataFrame, requeridas: tuple):
+    """Busca en las primeras 15 filas la que tiene las columnas requeridas y la usa como
+    encabezado. Devuelve (tabla, encontrado)."""
+    req = [_plano(r) for r in requeridas]
+    i_enc, ok = 0, False
+    for i in range(min(15, len(crudo))):
+        celdas = {_plano(c) for c in crudo.iloc[i].tolist() if pd.notna(c)}
+        if all(r in celdas for r in req):
+            i_enc, ok = i, True
+            break
+    cab = [str(c).strip() if pd.notna(c) and str(c).strip() else f"Columna {j + 1}"
+           for j, c in enumerate(crudo.iloc[i_enc].tolist())]
+    df = crudo.iloc[i_enc + 1:].copy()
+    df.columns = cab
+    df = df.loc[:, ~pd.Index(df.columns).duplicated()]
+    df = df.dropna(how="all").reset_index(drop=True).infer_objects()
+    return df, ok
+
+
+def leer_tabla(contenido: bytes, nombre: str, requeridas: tuple) -> pd.DataFrame:
+    """Lee un export (xlsx, xls, csv o tabla HTML) y devuelve la tabla con su encabezado."""
+    tipo = tipo_contenido(contenido)
+    if tipo == "cifrado":
+        raise ValueError(f"'{nombre}': {MENSAJE_CIFRADO}")
+    if tipo == "csv":
+        crudos = [pd.read_csv(io.StringIO(_decodificar(contenido)), sep=None, engine="python",
+                              header=None, dtype=object)]
+    elif tipo == "html":
+        try:
+            tablas = pd.read_html(io.StringIO(_decodificar(contenido)), header=0)
+        except ValueError as e:
+            raise ValueError(f"'{nombre}' no contiene ninguna tabla legible.") from e
+        crudos = []
+        for t in tablas:
+            cab = pd.DataFrame([[str(c) for c in t.columns]])
+            t = t.copy()
+            t.columns = range(t.shape[1])
+            crudos.append(pd.concat([cab, t.astype(object)], ignore_index=True))
+    else:
+        try:
+            x = pd.ExcelFile(io.BytesIO(contenido))
+        except ImportError as e:
+            raise ValueError(f"'{nombre}' es un Excel antiguo (.xls) y falta la librería 'xlrd' "
+                             "en requirements.txt.") from e
+        crudos = [pd.read_excel(x, sheet_name=h, header=None) for h in x.sheet_names]
+    candidatos = [_con_encabezado(c, requeridas) for c in crudos if len(c)]
+    if not candidatos:
+        raise ValueError(f"'{nombre}' está vacío.")
+    # La primera hoja/tabla que tenga las columnas requeridas; si ninguna, la primera
+    return next((df for df, ok in candidatos if ok), candidatos[0][0])
+
+
+# --- Carpeta del computador -------------------------------------------------
+def _patrones_locales() -> dict:
+    try:
+        return json.loads(CONFIG_AGENTE.read_text(encoding="utf-8")).get("archivos", {}) or {}
+    except Exception:  # noqa: BLE001  (no existe o no se puede leer: no hay modo carpeta)
+        return {}
+
+
+def _mas_reciente(patron):
+    # Se ignoran los temporales que crea Excel mientras el archivo está abierto (~$nombre.xlsx)
+    patron = os.path.expandvars(patron)
+    if not os.path.isabs(patron):  # ruta relativa: se busca desde la carpeta de app.py
+        patron = str(AQUI / patron)
+    archivos = [f for f in glob.glob(patron)
+                if os.path.isfile(f) and not os.path.basename(f).startswith("~$")]
+    return max(archivos, key=os.path.getmtime) if archivos else None
+
+
+@st.cache_data(show_spinner="Leyendo archivo…")
+def leer_local(ruta: str, mtime: float, requeridas: tuple) -> pd.DataFrame:
+    # mtime es parte de la clave del caché: si el archivo cambia, se vuelve a leer
+    return leer_tabla(Path(ruta).read_bytes(), os.path.basename(ruta), requeridas)
+
+
+# --- GitHub (rama «datos», la llena agente_pc.py) ---------------------------
+def gh_cfg():
+    tok, repo = _secreto("GITHUB_TOKEN"), _secreto("GITHUB_REPO")
+    if not tok or not repo:
+        return None
+    return {"token": tok, "repo": repo, "rama": _secreto("GITHUB_RAMA_DATOS", "datos"),
+            "api": _secreto("GITHUB_API", "https://api.github.com")}
+
+
+def _gh(cfg, metodo, ruta, cuerpo=None, crudo=False):
+    url = f"{cfg['api']}/repos/{cfg['repo']}/{ruta}"
+    if metodo == "GET" and ruta.startswith("contents/"):
+        url += f"?ref={cfg['rama']}"
+    datos = json.dumps(cuerpo).encode("utf-8") if cuerpo is not None else None
+    req = urllib.request.Request(url, data=datos, method=metodo, headers={
+        "Authorization": f"Bearer {cfg['token']}",
+        "Accept": "application/vnd.github.raw+json" if crudo else "application/vnd.github+json",
+        "X-GitHub-Api-Version": "2022-11-28", "User-Agent": "tablero-bss",
+        "Content-Type": "application/json"})
+    try:
+        with urllib.request.urlopen(req, timeout=120) as r:
+            return r.read()
+    except urllib.error.HTTPError as e:
+        if e.code == 404:
+            return None
+        raise RuntimeError(f"GitHub respondió {e.code}: {e.read()[:200]!r}") from e
+
+
+def _gh_meta_fresco() -> dict:
+    cfg = gh_cfg()
+    if not cfg:
+        return {}
+    try:
+        crudo = _gh(cfg, "GET", f"contents/{RUTA_GH}/meta.json", crudo=True)
+        return json.loads(crudo) if crudo else {}
+    except Exception:  # noqa: BLE001
+        return {}
+
+
+@st.cache_data(ttl=20, show_spinner=False)
+def gh_meta() -> dict:
+    """meta.json del agente (qué archivo hay de cada tipo y de qué fecha). Se refresca cada 20 s."""
+    return _gh_meta_fresco()
+
+
+@st.cache_data(show_spinner="Descargando archivo…")
+def leer_github(nombre: str, version: str, requeridas: tuple) -> pd.DataFrame:
+    # version (huella del archivo) es parte de la clave del caché: si el agente sube otro, se descarga
+    datos = _gh(gh_cfg(), "GET", f"contents/{RUTA_GH}/{nombre}", crudo=True)
+    if datos is None:
+        raise ValueError(f"No encontré '{nombre}' en GitHub.")
+    return leer_tabla(datos, nombre, requeridas)
+
+
+def gh_escribir(cfg, ruta, datos: bytes, mensaje: str):
+    actual = _gh(cfg, "GET", f"contents/{ruta}")
+    cuerpo = {"message": mensaje, "content": base64.b64encode(datos).decode(), "branch": cfg["rama"]}
+    if actual:
+        cuerpo["sha"] = json.loads(actual).get("sha")
+    _gh(cfg, "PUT", f"contents/{ruta}", cuerpo)
+
+
+def gh_asegurar_rama(cfg):
+    if _gh(cfg, "GET", f"git/ref/heads/{cfg['rama']}"):
+        return
+    base = json.loads(_gh(cfg, "GET", "")).get("default_branch", "main")
+    sha = json.loads(_gh(cfg, "GET", f"git/ref/heads/{base}"))["object"]["sha"]
+    _gh(cfg, "POST", "git/refs", {"ref": f"refs/heads/{cfg['rama']}", "sha": sha})
+
+
+def solicitar_actualizacion():
+    """Pide al computador (agente_pc.py) que suba los archivos más recientes y espera la respuesta."""
+    cfg = gh_cfg()
+    sid = uuid.uuid4().hex[:10]
+    try:
+        gh_asegurar_rama(cfg)
+        gh_escribir(cfg, f"{RUTA_GH}/solicitud.json",
+                    json.dumps({"id": sid, "hora": datetime.now(ZONA).strftime("%d/%m/%Y %H:%M")}).encode(),
+                    "Solicitud de actualización")
+    except Exception as e:  # noqa: BLE001
+        st.error(f"No pude enviar la solicitud: {e}")
+        return
+    espera = 180
+    barra = st.progress(0.0, text="Pidiendo los datos al computador…")
+    t0 = time.time()
+    while time.time() - t0 < espera:
+        time.sleep(5)
+        if _gh_meta_fresco().get("solicitud") == sid:
+            gh_meta.clear()
+            barra.progress(1.0, text="Datos actualizados.")
+            st.rerun()
+        barra.progress(min((time.time() - t0) / espera, 0.99),
+                       text="Esperando que el computador envíe los archivos…")
+    barra.empty()
+    st.warning("El computador no respondió en 3 minutos. Revisa que esté encendido y con el agente "
+               "abierto. Mientras tanto se muestran los últimos datos.")
+
+
+# --- Google Sheets (respaldo) ----------------------------------------------
+@st.cache_data(ttl=60, show_spinner="Cargando desde Google Sheets…")
+def cargar_sheet(url):
     return pd.read_csv(url)
+
+
+# --- Elegir el origen de cada pestaña ---------------------------------------
+def ubicar_fuente(clave: str):
+    """Dice de dónde sale una fuente sin leerla: (origen, detalle, archivo, fecha 'dd/mm/aaaa hh:mm')."""
+    patron = _patrones_locales().get(clave)
+    if patron:
+        ruta = _mas_reciente(patron)
+        if ruta:
+            mt = os.path.getmtime(ruta)
+            return ("carpeta", (ruta, mt), os.path.basename(ruta),
+                    datetime.fromtimestamp(mt).strftime("%d/%m/%Y %H:%M"))
+    if gh_cfg():
+        meta = gh_meta()
+        nombre = meta.get("archivos", {}).get(clave)
+        if nombre:
+            o = meta.get("origen", {}).get(clave, {})
+            return ("github", (nombre, meta.get("versiones", {}).get(clave, "")),
+                    o.get("archivo") or nombre,
+                    o.get("modificado") or meta.get("subidos", {}).get(clave) or meta.get("publicado", ""))
+    if FUENTES[clave]["url"]:
+        return ("sheet", FUENTES[clave]["url"], "Google Sheets", "")
+    return (None, None, "", "")
+
+
+def obtener_fuente(clave: str) -> pd.DataFrame:
+    """Tabla de la fuente, con los nombres de columna que espera el tablero."""
+    df = _obtener_fuente_cruda(clave)
+    cambios = {viejo: nuevo for viejo, nuevo in FUENTES[clave].get("renombrar", {}).items()
+               if viejo in df.columns and nuevo not in df.columns}
+    return df.rename(columns=cambios) if cambios else df
+
+
+def _obtener_fuente_cruda(clave: str) -> pd.DataFrame:
+    origen, detalle, _, _ = ubicar_fuente(clave)
+    req = FUENTES[clave]["requeridas"]
+    if origen == "carpeta":
+        return leer_local(detalle[0], detalle[1], req)
+    if origen == "github":
+        return leer_github(detalle[0], detalle[1], req)
+    if origen == "sheet":
+        return cargar_sheet(detalle)
+    raise ValueError(f"No hay datos para «{FUENTES[clave]['etiqueta']}»: no encontré archivos en la "
+                     "carpeta ni en GitHub, y no hay URL de Google Sheets.")
+
+
+def edad_dias(texto):
+    try:
+        f = datetime.strptime(str(texto).strip(), "%d/%m/%Y %H:%M")
+    except ValueError:
+        return None
+    return max((datetime.now(ZONA).replace(tzinfo=None) - f).total_seconds() / 86400, 0)
+
+
+def texto_edad(dias):
+    if dias is None:
+        return ""
+    if dias < 1 / 24:
+        return "hace minutos"
+    if dias < 1:
+        return f"hace {int(dias * 24)} h"
+    return f"hace {int(dias)} día(s)"
+
+
+ICONO_ORIGEN = {"carpeta": "📁 Carpeta del PC", "github": "☁️ Enviado por el agente",
+                "sheet": "📄 Google Sheets"}
+
+
+def nota_fuente(clave: str):
+    """Línea pequeña bajo el título de cada pestaña: de dónde salen los datos y de qué fecha."""
+    origen, _, archivo, fecha = ubicar_fuente(clave)
+    if origen is None:
+        return
+    dias = edad_dias(fecha)
+    marca = "⚠️ " if dias is not None and dias >= 2 else ""
+    partes = [ICONO_ORIGEN[origen]]
+    if origen != "sheet":
+        partes.append(f"`{archivo}`")
+    if fecha:
+        partes.append(f"{marca}{fecha} ({texto_edad(dias)})")
+    st.caption("Fuente: " + " · ".join(partes))
 
 
 @st.dialog("🔐 Confirmación requerida")
@@ -133,6 +475,8 @@ def modal_autenticacion():
             st.error("❌ Contraseña incorrecta. Intenta nuevamente.")
 
 
+_AGENTE = bool(gh_cfg() and str(_secreto("AGENTE_PC", "")).strip().lower() in ("1", "true", "si", "sí", "yes"))
+
 with st.sidebar:
     st.markdown(
         """
@@ -141,15 +485,37 @@ with st.sidebar:
             🔄 Sincronización
         </h3>
         <p style="color: #64748b; font-size: 0.85rem; margin-bottom: 12px;">
-            Forzar actualización en tiempo real borrando el caché local de Google Sheets.
+            Los datos salen de los archivos más recientes de la carpeta. «Actualizar» vuelve a leerlos.
         </p>
     </div>
     """,
         unsafe_allow_html=True,
     )
 
-    if st.button("🔄 Actualizar Datos Ahora", use_container_width=True):
+    _clic_agente = False
+    if _AGENTE:
+        _clic_agente = st.button("🔄 Actualizar datos desde el computador", key="btn_agente",
+                                 use_container_width=True, type="primary",
+                                 help="Le pide al computador de quien administra la app que envíe los "
+                                      "archivos más recientes. Tarda 1 o 2 minutos.")
+    if st.button("♻️ Volver a leer los datos", use_container_width=True):
         modal_autenticacion()
+
+    _filas_f = [(FUENTES[k]["etiqueta"], *ubicar_fuente(k)) for k in FUENTES]
+    if any(o in ("carpeta", "github") for _, o, *_ in _filas_f):
+        st.markdown("**🕒 Fecha de los archivos**")
+        for etq, origen, _, archivo, fecha in _filas_f:
+            if origen in ("carpeta", "github"):
+                d = edad_dias(fecha)
+                st.markdown(f"{'⚠️' if d is not None and d >= 2 else '✅'} **{etq}** · {fecha}  \n"
+                            f"<span style='opacity:.65;font-size:.8em'>{archivo} · {texto_edad(d)}</span>",
+                            unsafe_allow_html=True)
+            elif origen == "sheet":
+                st.markdown(f"📄 **{etq}** · Google Sheets")
+        st.caption("⚠️ = el archivo tiene 2 días o más.")
+
+if _clic_agente:
+    solicitar_actualizacion()
 
 tab_seleccionada = st.radio(
     "Selecciona el tablero:",
@@ -163,7 +529,8 @@ tab_seleccionada = st.radio(
 # PESTAÑA 1: GENERAL BSS
 # ==========================================
 if tab_seleccionada == "📋 General BSS":
-    st.write("Sincronización en tiempo real (Excluyendo sitios en **PRODUCCIÓN**).")
+    st.write("Sitios pendientes (excluyendo los que están en **PRODUCCIÓN**).")
+    nota_fuente("general")
 
     st.markdown(
         """
@@ -179,16 +546,16 @@ if tab_seleccionada == "📋 General BSS":
     )
 
     try:
-        df = cargar_datos(SHEET_URL_GENERAL)
+        df = obtener_fuente("general")
         required_cols = {"Site Name", "Proyecto", "Territorio Comercial", "SS IMP", "Integracion", "Estado Macro", "Estado Insrv"}
         
         if not required_cols.issubset(df.columns):
             st.error(f"Faltan columnas requeridas. Se esperaban al menos: {required_cols}")
         else:
             df_proc = df.copy()
-            df_proc = df_proc[df_proc["Estado Macro"].astype(str).str.strip().str.upper() != "PRODUCCIÓN"]
-            df_proc["Fecha_Integracion_DT"] = pd.to_datetime(df_proc["Integracion"], dayfirst=True, errors="coerce")
-            df_proc["Fecha_OnAir_DT"] = pd.to_datetime(df_proc["OnAir"], dayfirst=True, errors="coerce") if "OnAir" in df_proc.columns else pd.NaT
+            df_proc = df_proc[df_proc["Estado Macro"].map(_plano) != "produccion"]
+            df_proc["Fecha_Integracion_DT"] = a_fecha(df_proc["Integracion"])
+            df_proc["Fecha_OnAir_DT"] = a_fecha(df_proc["OnAir"]) if "OnAir" in df_proc.columns else pd.NaT
             fecha_actual = pd.Timestamp.now().floor("d")
             df_proc["Dias_Desde_Integracion"] = (fecha_actual - df_proc["Fecha_Integracion_DT"]).dt.days
 
@@ -291,7 +658,7 @@ if tab_seleccionada == "📋 General BSS":
             st.download_button("📥 Descargar Reporte General (CSV)", data=csv_gen, file_name=f"control_bss_{datetime.now().strftime('%Y%m%d')}.csv", mime="text/csv")
 
     except Exception as e:
-        st.error(f"Error al conectar con la pestaña General de Google Sheets: {e}")
+        st.error(f"Error al cargar los datos de General BSS: {e}")
 
 # ==========================================
 # PESTAÑA 2: SITIOS RECHAZADOS (PESTAÑA UMBRELLA)
@@ -312,200 +679,198 @@ elif tab_seleccionada == "🚫 Sitios Rechazados (Umbrella)":
         unsafe_allow_html=True,
     )
 
-    if SHEET_URL_UMBRELLA == "PEGA_AQUI_LA_URL_CSV_DE_LA_PESTAÑA_UMBRELLA":
-        st.warning("⚠️ Debes publicar la pestaña 'umbrella' en Google Sheets como CSV y pegar la URL en `SHEET_URL_UMBRELLA`.")
-    else:
-        try:
-            df_umbrella = cargar_datos(SHEET_URL_UMBRELLA)
+    nota_fuente("umbrella")
+    try:
+        df_umbrella = obtener_fuente("umbrella")
 
-            if df_umbrella.empty:
-                st.warning("⚠️ La pestaña de Umbrella no devolvió registros.")
-            else:
-                # 1. Identificación flexible de columnas clave
-                col_sitio = None
-                for col in df_umbrella.columns:
-                    col_norm = str(col).strip().lower().replace("_", " ")
-                    if col_norm in ["nombre sitio", "nombre_sitio", "sitio b", "sitio_b", "sitio", "site name"]:
-                        col_sitio = col
-                        break
+        if df_umbrella.empty:
+            st.warning("⚠️ La pestaña de Umbrella no devolvió registros.")
+        else:
+            # 1. Identificación flexible de columnas clave
+            col_sitio = None
+            for col in df_umbrella.columns:
+                col_norm = str(col).strip().lower().replace("_", " ")
+                if col_norm in ["nombre sitio", "nombre_sitio", "sitio b", "sitio_b", "sitio", "site name"]:
+                    col_sitio = col
+                    break
 
-                col_uuid = None
-                for col in df_umbrella.columns:
-                    if str(col).strip().lower() in ["id", "flujo_uuid", "flujo uuid", "uuid"]:
-                        col_uuid = col
-                        break
+            col_uuid = None
+            for col in df_umbrella.columns:
+                if str(col).strip().lower() in ["id", "flujo_uuid", "flujo uuid", "uuid"]:
+                    col_uuid = col
+                    break
 
-                col_fecha_estado = None
-                for col in df_umbrella.columns:
-                    if "fecha" in str(col).strip().lower().replace("_", " "):
-                        col_fecha_estado = col
-                        break
-                
-                col_estado_exacta = None
-                for col in df_umbrella.columns:
-                    if str(col).strip().lower() == "estado":
-                        col_estado_exacta = col
-                        break
-                        
-                col_plantilla_exacta = None
-                for col in df_umbrella.columns:
-                    if str(col).strip().lower() == "plantilla":
-                        col_plantilla_exacta = col
-                        break
-
-                col_agrupador = col_sitio if col_sitio else (col_uuid if col_uuid else df_umbrella.columns[0])
-                df_umb_work = df_umbrella.copy()
-
-                # Fechas en formato día/mes/año (dd/mm/aaaa)
-                if col_fecha_estado:
-                    df_umb_work["_fecha_dt"] = pd.to_datetime(df_umb_work[col_fecha_estado], dayfirst=True, errors="coerce")
-                else:
-                    df_umb_work["_fecha_dt"] = pd.NaT
-
-                df_umb_work["_orig_index"] = df_umb_work.index
-
-                # Ordenar cronológicamente para tener el historial correcto
-                df_umb_work = df_umb_work.sort_values(
-                    by=[col_agrupador, "_fecha_dt", "_orig_index"], ascending=[True, True, True], na_position="first"
-                )
-
-                # 2. Filtrar para quedarse solo con la ÚLTIMA decisión definitiva (Aprobado o Rechazado)
-                if col_estado_exacta:
-                    # Filtramos filas para descartar estados intermedios como "Creado", "Asignado", "En espera"
-                    mask_decisivo = df_umb_work[col_estado_exacta].astype(str).str.lower().str.contains(r'aprobado|rechaz', regex=True, na=False)
-                    df_decisiones = df_umb_work[mask_decisivo].copy()
+            col_fecha_estado = None
+            for col in df_umbrella.columns:
+                if "fecha" in str(col).strip().lower().replace("_", " "):
+                    col_fecha_estado = col
+                    break
+            
+            col_estado_exacta = None
+            for col in df_umbrella.columns:
+                if str(col).strip().lower() == "estado":
+                    col_estado_exacta = col
+                    break
                     
-                    if not df_decisiones.empty:
-                        df_latest = df_decisiones.groupby(col_agrupador, as_index=False, dropna=False).last()
-                    else:
-                        df_latest = df_umb_work.groupby(col_agrupador, as_index=False, dropna=False).last()
+            col_plantilla_exacta = None
+            for col in df_umbrella.columns:
+                if str(col).strip().lower() == "plantilla":
+                    col_plantilla_exacta = col
+                    break
+
+            col_agrupador = col_sitio if col_sitio else (col_uuid if col_uuid else df_umbrella.columns[0])
+            df_umb_work = df_umbrella.copy()
+
+            # Fechas en formato día/mes/año (dd/mm/aaaa)
+            if col_fecha_estado:
+                df_umb_work["_fecha_dt"] = a_fecha(df_umb_work[col_fecha_estado])
+            else:
+                df_umb_work["_fecha_dt"] = pd.NaT
+
+            df_umb_work["_orig_index"] = df_umb_work.index
+
+            # Ordenar cronológicamente para tener el historial correcto
+            df_umb_work = df_umb_work.sort_values(
+                by=[col_agrupador, "_fecha_dt", "_orig_index"], ascending=[True, True, True], na_position="first"
+            )
+
+            # 2. Filtrar para quedarse solo con la ÚLTIMA decisión definitiva (Aprobado o Rechazado)
+            if col_estado_exacta:
+                # Filtramos filas para descartar estados intermedios como "Creado", "Asignado", "En espera"
+                mask_decisivo = df_umb_work[col_estado_exacta].astype(str).str.lower().str.contains(r'aprobado|rechaz', regex=True, na=False)
+                df_decisiones = df_umb_work[mask_decisivo].copy()
+                
+                if not df_decisiones.empty:
+                    df_latest = df_decisiones.groupby(col_agrupador, as_index=False, dropna=False).last()
                 else:
                     df_latest = df_umb_work.groupby(col_agrupador, as_index=False, dropna=False).last()
+            else:
+                df_latest = df_umb_work.groupby(col_agrupador, as_index=False, dropna=False).last()
 
-                # 3. Evaluar si la decisión final fue estrictamente Rechazado por NOC o RF
-                def es_rechazado_final_rf_noc(row):
-                    if col_estado_exacta and pd.notna(row.get(col_estado_exacta)):
-                        estado_final = str(row[col_estado_exacta]).lower()
-                        return "rechaz" in estado_final and ("rf" in estado_final or "noc" in estado_final)
-                    else:
-                        str_vals = [str(val) for val in row.values if pd.notna(val)]
-                        text_raw = " ".join(str_vals).lower()
-                        return "rechaz" in text_raw and ("rf" in text_raw or "noc" in text_raw)
-
-                mask_rechazados = df_latest.apply(es_rechazado_final_rf_noc, axis=1)
-                df_rechazados = df_latest[mask_rechazados].copy()
-                df_rechazados = df_rechazados.drop(columns=["_fecha_dt", "_orig_index"], errors="ignore")
-
-                # Limpieza de columnas innecesarias
-                terminos_a_eliminar = [
-                    "secuencial", "nombre flujo", "id sitio", "idsitio", "imagen", "foto", "photo", "img", "evidencia", 
-                    "pic", "adjunto", "url", "link", "solicitante", "zona comercial", "regional", "diseñador", "site owner", 
-                    "owner soporte zona", "sistema de energia", "odh", "proyecto", "smp", "wo", "tecnologia", 
-                    "escenario modernizacion", "turno", "metodo recepcion", "operacion planta electrica"
-                ]
-
-                cols_para_drop = []
-                for col in df_rechazados.columns:
-                    col_limpia = re.sub(r"[\s_]+", " ", str(col).strip()).lower()
-                    if col in [col_sitio, col_uuid, col_fecha_estado, col_estado_exacta, col_plantilla_exacta]:
-                        continue
-                    if any(term in col_limpia for term in terminos_a_eliminar):
-                        cols_para_drop.append(col)
-
-                df_rechazados_clean = df_rechazados.drop(columns=cols_para_drop, errors="ignore").copy()
-
-                # 4. Clasificación por Días Transcurridos
-                if col_fecha_estado and not df_rechazados_clean.empty:
-                    fechas_estado_dt = pd.to_datetime(df_rechazados_clean[col_fecha_estado], dayfirst=True, errors="coerce")
-                    fecha_actual_umb = pd.Timestamp.now().floor("d")
-                    df_rechazados_clean["Dias_Num_Umbrella"] = (fecha_actual_umb - fechas_estado_dt).dt.days
-
-                    def clasificar_condicion_umbrella(row):
-                        dias = row["Dias_Num_Umbrella"]
-                        if pd.isna(dias): return "Sin Fecha Estado"
-                        elif dias >= 16: return "Crítico"
-                        elif dias >= 8: return "Alerta"
-                        elif dias >= 0: return "En Norma"
-                        else: return "Fecha Futura / Error"
-
-                    df_rechazados_clean["Condición / Estado"] = df_rechazados_clean.apply(clasificar_condicion_umbrella, axis=1)
+            # 3. Evaluar si la decisión final fue estrictamente Rechazado por NOC o RF
+            def es_rechazado_final_rf_noc(row):
+                if col_estado_exacta and pd.notna(row.get(col_estado_exacta)):
+                    estado_final = str(row[col_estado_exacta]).lower()
+                    return "rechaz" in estado_final and ("rf" in estado_final or "noc" in estado_final)
                 else:
-                    df_rechazados_clean["Dias_Num_Umbrella"] = pd.NA
-                    df_rechazados_clean["Condición / Estado"] = "Sin Fecha Estado"
+                    str_vals = [str(val) for val in row.values if pd.notna(val)]
+                    text_raw = " ".join(str_vals).lower()
+                    return "rechaz" in text_raw and ("rf" in text_raw or "noc" in text_raw)
 
-                prioridad_map_umb = {"Crítico": 1, "Alerta": 2, "En Norma": 3, "Sin Fecha Estado": 4, "Fecha Futura / Error": 5}
-                df_rechazados_clean["Prioridad"] = df_rechazados_clean["Condición / Estado"].map(prioridad_map_umb)
-                df_rechazados_clean = df_rechazados_clean.sort_values(by=["Prioridad", "Dias_Num_Umbrella"], ascending=[True, False])
+            mask_rechazados = df_latest.apply(es_rechazado_final_rf_noc, axis=1)
+            df_rechazados = df_latest[mask_rechazados].copy()
+            df_rechazados = df_rechazados.drop(columns=["_fecha_dt", "_orig_index"], errors="ignore")
 
-                # Buscador e Interfaz
-                col_input, col_btn = st.columns([4, 1])
-                with col_input: search_query = st.text_input("🔍 **Buscar por Nombre de Sitio o ID/UUID:**", key="search_sitio_umbrella")
-                with col_btn: st.write("##"); btn_buscar = st.button("🔍 Buscar", key="btn_buscar_umbrella", use_container_width=True)
+            # Limpieza de columnas innecesarias
+            terminos_a_eliminar = [
+                "secuencial", "nombre flujo", "id sitio", "idsitio", "imagen", "foto", "photo", "img", "evidencia", 
+                "pic", "adjunto", "url", "link", "solicitante", "zona comercial", "regional", "diseñador", "site owner", 
+                "owner soporte zona", "sistema de energia", "odh", "proyecto", "smp", "wo", "tecnologia", 
+                "escenario modernizacion", "turno", "metodo recepcion", "operacion planta electrica"
+            ]
 
-                if search_query.strip():
-                    query = search_query.strip()
-                    condiciones = []
-                    if col_sitio: condiciones.append(df_rechazados_clean[col_sitio].astype(str).str.contains(query, case=False, na=False))
-                    if col_uuid: condiciones.append(df_rechazados_clean[col_uuid].astype(str).str.contains(query, case=False, na=False))
+            cols_para_drop = []
+            for col in df_rechazados.columns:
+                col_limpia = re.sub(r"[\s_]+", " ", str(col).strip()).lower()
+                if col in [col_sitio, col_uuid, col_fecha_estado, col_estado_exacta, col_plantilla_exacta]:
+                    continue
+                if any(term in col_limpia for term in terminos_a_eliminar):
+                    cols_para_drop.append(col)
 
-                    if condiciones:
-                        mask_search = condiciones[0]
-                        for cond in condiciones[1:]: mask_search |= cond
-                        df_rechazados_clean = df_rechazados_clean[mask_search]
-                    else:
-                        mask_search = df_rechazados_clean.astype(str).apply(lambda row: row.str.contains(query, case=False, na=False)).any(axis=1)
-                        df_rechazados_clean = df_rechazados_clean[mask_search]
+            df_rechazados_clean = df_rechazados.drop(columns=cols_para_drop, errors="ignore").copy()
 
-                df_rechazados_clean["Días Transcurridos"] = df_rechazados_clean["Dias_Num_Umbrella"].apply(lambda x: f"{int(x)} días" if pd.notna(x) else "Sin Fecha Estado")
+            # 4. Clasificación por Días Transcurridos
+            if col_fecha_estado and not df_rechazados_clean.empty:
+                fechas_estado_dt = a_fecha(df_rechazados_clean[col_fecha_estado])
+                fecha_actual_umb = pd.Timestamp.now().floor("d")
+                df_rechazados_clean["Dias_Num_Umbrella"] = (fecha_actual_umb - fechas_estado_dt).dt.days
 
-                # Métricas
-                c1, c2, c3, c4 = st.columns(4)
-                with c1: render_tarjeta_metrica("Total Rechazados RF/NOC", len(df_rechazados_clean), "#f8fafc", "#cbd5e1", "#0f172a")
-                with c2: render_tarjeta_metrica("Críticos", (df_rechazados_clean["Condición / Estado"] == "Crítico").sum(), "#fdf2f2", "#f8b4b4", "#9b2c2c")
-                with c3: render_tarjeta_metrica("Alerta", (df_rechazados_clean["Condición / Estado"] == "Alerta").sum(), "#fffaf0", "#fbd38d", "#9c4221")
-                with c4: render_tarjeta_metrica("En Norma", (df_rechazados_clean["Condición / Estado"] == "En Norma").sum(), "#f0fff4", "#9ae6b4", "#22543d")
+                def clasificar_condicion_umbrella(row):
+                    dias = row["Dias_Num_Umbrella"]
+                    if pd.isna(dias): return "Sin Fecha Estado"
+                    elif dias >= 16: return "Crítico"
+                    elif dias >= 8: return "Alerta"
+                    elif dias >= 0: return "En Norma"
+                    else: return "Fecha Futura / Error"
 
-                st.markdown("---")
+                df_rechazados_clean["Condición / Estado"] = df_rechazados_clean.apply(clasificar_condicion_umbrella, axis=1)
+            else:
+                df_rechazados_clean["Dias_Num_Umbrella"] = pd.NA
+                df_rechazados_clean["Condición / Estado"] = "Sin Fecha Estado"
 
-                # Ordenamiento de columnas en la tabla final
-                cols = list(df_rechazados_clean.columns)
-                prioridad = [col_sitio, "Condición / Estado", "Días Transcurridos", col_fecha_estado, col_uuid, col_estado_exacta, col_plantilla_exacta]
-                prioridad_existente = [c for c in prioridad if c and c in cols]
+            prioridad_map_umb = {"Crítico": 1, "Alerta": 2, "En Norma": 3, "Sin Fecha Estado": 4, "Fecha Futura / Error": 5}
+            df_rechazados_clean["Prioridad"] = df_rechazados_clean["Condición / Estado"].map(prioridad_map_umb)
+            df_rechazados_clean = df_rechazados_clean.sort_values(by=["Prioridad", "Dias_Num_Umbrella"], ascending=[True, False])
 
-                for c in prioridad_existente:
-                    if c in cols: cols.remove(c)
-                for col_aux in ["Dias_Num_Umbrella", "Prioridad"]:
-                    if col_aux in cols: cols.remove(col_aux)
+            # Buscador e Interfaz
+            col_input, col_btn = st.columns([4, 1])
+            with col_input: search_query = st.text_input("🔍 **Buscar por Nombre de Sitio o ID/UUID:**", key="search_sitio_umbrella")
+            with col_btn: st.write("##"); btn_buscar = st.button("🔍 Buscar", key="btn_buscar_umbrella", use_container_width=True)
 
-                df_rechazados_final = df_rechazados_clean[prioridad_existente + cols]
+            if search_query.strip():
+                query = search_query.strip()
+                condiciones = []
+                if col_sitio: condiciones.append(df_rechazados_clean[col_sitio].astype(str).str.contains(query, case=False, na=False))
+                if col_uuid: condiciones.append(df_rechazados_clean[col_uuid].astype(str).str.contains(query, case=False, na=False))
 
-                def colorear_condicion_umb(val):
-                    if val == "Crítico": return "background-color: #f8d7da; color: #842029; font-weight: bold;"
-                    elif val == "Alerta": return "background-color: #fff3cd; color: #664d03; font-weight: bold;"
-                    elif val == "En Norma": return "background-color: #d1e7dd; color: #0f5132; font-weight: bold;"
-                    elif val == "Sin Fecha Estado": return "background-color: #e2e3e5; color: #41464b; font-weight: bold;"
-                    return ""
-
-                styled_df_umb = df_rechazados_final.style.map(colorear_condicion_umb, subset=["Condición / Estado"])
-
-                if not df_rechazados_final.empty:
-                    col_config_umb = {
-                        "Condición / Estado": st.column_config.TextColumn("Condición / Estado", width="medium"),
-                        "Días Transcurridos": st.column_config.TextColumn("Días Transcurridos", width="small"),
-                    }
-                    if col_sitio: col_config_umb[col_sitio] = st.column_config.TextColumn(col_sitio, width="medium", pinned=True)
-                    if col_estado_exacta: col_config_umb[col_estado_exacta] = st.column_config.TextColumn(col_estado_exacta, width="medium")
-                    if col_plantilla_exacta: col_config_umb[col_plantilla_exacta] = st.column_config.TextColumn(col_plantilla_exacta, width="medium")
-
-                    st.dataframe(styled_df_umb, use_container_width=True, hide_index=True, column_config=col_config_umb)
-
-                    csv_umbrella = df_rechazados_final.to_csv(index=False).encode("utf-8")
-                    st.download_button("📥 Descargar Reporte Umbrella (CSV)", data=csv_umbrella, file_name=f"rechazados_{datetime.now().strftime('%Y%m%d')}.csv", mime="text/csv")
+                if condiciones:
+                    mask_search = condiciones[0]
+                    for cond in condiciones[1:]: mask_search |= cond
+                    df_rechazados_clean = df_rechazados_clean[mask_search]
                 else:
-                    st.info("No se encontraron registros rechazados en RF o NOC con los criterios seleccionados.")
+                    mask_search = df_rechazados_clean.astype(str).apply(lambda row: row.str.contains(query, case=False, na=False)).any(axis=1)
+                    df_rechazados_clean = df_rechazados_clean[mask_search]
 
-        except Exception as e_umb:
-            st.error(f"Error al cargar la pestaña umbrella: {e_umb}")
+            df_rechazados_clean["Días Transcurridos"] = df_rechazados_clean["Dias_Num_Umbrella"].apply(lambda x: f"{int(x)} días" if pd.notna(x) else "Sin Fecha Estado")
+
+            # Métricas
+            c1, c2, c3, c4 = st.columns(4)
+            with c1: render_tarjeta_metrica("Total Rechazados RF/NOC", len(df_rechazados_clean), "#f8fafc", "#cbd5e1", "#0f172a")
+            with c2: render_tarjeta_metrica("Críticos", (df_rechazados_clean["Condición / Estado"] == "Crítico").sum(), "#fdf2f2", "#f8b4b4", "#9b2c2c")
+            with c3: render_tarjeta_metrica("Alerta", (df_rechazados_clean["Condición / Estado"] == "Alerta").sum(), "#fffaf0", "#fbd38d", "#9c4221")
+            with c4: render_tarjeta_metrica("En Norma", (df_rechazados_clean["Condición / Estado"] == "En Norma").sum(), "#f0fff4", "#9ae6b4", "#22543d")
+
+            st.markdown("---")
+
+            # Ordenamiento de columnas en la tabla final
+            cols = list(df_rechazados_clean.columns)
+            prioridad = [col_sitio, "Condición / Estado", "Días Transcurridos", col_fecha_estado, col_uuid, col_estado_exacta, col_plantilla_exacta]
+            prioridad_existente = [c for c in prioridad if c and c in cols]
+
+            for c in prioridad_existente:
+                if c in cols: cols.remove(c)
+            for col_aux in ["Dias_Num_Umbrella", "Prioridad"]:
+                if col_aux in cols: cols.remove(col_aux)
+
+            df_rechazados_final = df_rechazados_clean[prioridad_existente + cols]
+
+            def colorear_condicion_umb(val):
+                if val == "Crítico": return "background-color: #f8d7da; color: #842029; font-weight: bold;"
+                elif val == "Alerta": return "background-color: #fff3cd; color: #664d03; font-weight: bold;"
+                elif val == "En Norma": return "background-color: #d1e7dd; color: #0f5132; font-weight: bold;"
+                elif val == "Sin Fecha Estado": return "background-color: #e2e3e5; color: #41464b; font-weight: bold;"
+                return ""
+
+            styled_df_umb = df_rechazados_final.style.map(colorear_condicion_umb, subset=["Condición / Estado"])
+
+            if not df_rechazados_final.empty:
+                col_config_umb = {
+                    "Condición / Estado": st.column_config.TextColumn("Condición / Estado", width="medium"),
+                    "Días Transcurridos": st.column_config.TextColumn("Días Transcurridos", width="small"),
+                }
+                if col_sitio: col_config_umb[col_sitio] = st.column_config.TextColumn(col_sitio, width="medium", pinned=True)
+                if col_estado_exacta: col_config_umb[col_estado_exacta] = st.column_config.TextColumn(col_estado_exacta, width="medium")
+                if col_plantilla_exacta: col_config_umb[col_plantilla_exacta] = st.column_config.TextColumn(col_plantilla_exacta, width="medium")
+
+                st.dataframe(styled_df_umb, use_container_width=True, hide_index=True, column_config=col_config_umb)
+
+                csv_umbrella = df_rechazados_final.to_csv(index=False).encode("utf-8")
+                st.download_button("📥 Descargar Reporte Umbrella (CSV)", data=csv_umbrella, file_name=f"rechazados_{datetime.now().strftime('%Y%m%d')}.csv", mime="text/csv")
+            else:
+                st.info("No se encontraron registros rechazados en RF o NOC con los criterios seleccionados.")
+
+    except Exception as e_umb:
+        st.error(f"Error al cargar la pestaña umbrella: {e_umb}")
 
 # ==========================================
 # PESTAÑA 3: DASHBOARD DE PRODUCCIÓN
@@ -513,179 +878,176 @@ elif tab_seleccionada == "🚫 Sitios Rechazados (Umbrella)":
 elif tab_seleccionada == "📈 Sitios en Producción":
     st.header("📈 Dashboard de Sitios en Producción")
     
-    if SHEET_URL_PRODUCCION == "PAGA_AQUI_EL_ENLACE_CSV_QUE_COPIASTE_EN_EL_PASO_6":
-        st.warning("⚠️ Debes pegar la URL CSV de la pestaña de Producción en el código (SHEET_URL_PRODUCCION).")
-    else:
-        try:
-            with st.spinner('Cargando datos desde Google Sheets...'):
-                df_bss = cargar_datos(SHEET_URL_PRODUCCION)
+    nota_fuente("produccion")
+    try:
+        df_bss = obtener_fuente("produccion")
+        
+        # Buscar dinámicamente la columna que contenga "insrv"
+        col_fecha = next((col for col in df_bss.columns if 'insrv' in str(col).lower()), None)
+        
+        if not col_fecha:
+            st.error("❌ Los datos de Producción no tienen la columna 'Fecha InSrv'. Verifica el archivo.")
+        else:
+            # 1. Filtrar y preparar datos base
+            df_prod = df_bss[df_bss[col_fecha].notna()].copy()
+            df_prod['Estado'] = 'Producción'
+            df_prod['Fecha'] = a_fecha(df_prod[col_fecha])
+            df_prod['Mes'] = df_prod['Fecha'].dt.to_period('M').astype(str)
+            df_prod['Semana'] = df_prod['Fecha'].dt.strftime('%G-W%V') 
+            df_prod = df_prod.dropna(subset=['Fecha']).copy()
+            df_prod = df_prod.sort_values(by='Fecha')
             
-            # Buscar dinámicamente la columna que contenga "insrv"
-            col_fecha = next((col for col in df_bss.columns if 'insrv' in str(col).lower()), None)
+            # ==========================================
+            # 2. SECCIÓN DE FILTROS INTERACTIVOS
+            # ==========================================
+            st.markdown("### 🔍 Filtros de Búsqueda")
             
-            if not col_fecha:
-                st.error("❌ La pestaña de Google Sheets no contiene la columna 'Fecha InSrv'. Verifica los datos.")
-            else:
-                # 1. Filtrar y preparar datos base
-                df_prod = df_bss[df_bss[col_fecha].notna()].copy()
-                df_prod['Estado'] = 'Producción'
-                df_prod['Fecha'] = pd.to_datetime(df_prod[col_fecha], dayfirst=True, errors='coerce')
-                df_prod['Mes'] = df_prod['Fecha'].dt.to_period('M').astype(str)
-                df_prod['Semana'] = df_prod['Fecha'].dt.strftime('%G-W%V') 
-                df_prod = df_prod.dropna(subset=['Fecha']).copy()
-                df_prod = df_prod.sort_values(by='Fecha')
+            # NUEVO: Búsqueda flexible por nombre de sitio
+            busqueda_sitio_prod = st.text_input("🔍 Buscar por Nombre de Sitio", key="search_sitio_prod")
+            
+            col_f1, col_f2 = st.columns(2)
+            
+            with col_f1:
+                meses = sorted(list(df_prod['Mes'].unique()))
+                mes_sel = st.multiselect("📅 Filtrar por Mes", options=meses)
                 
-                # ==========================================
-                # 2. SECCIÓN DE FILTROS INTERACTIVOS
-                # ==========================================
-                st.markdown("### 🔍 Filtros de Búsqueda")
+            with col_f2:
+                semanas = sorted(list(df_prod['Semana'].unique()))
+                semana_sel = st.multiselect("📆 Filtrar por Semana", options=semanas)
+            
+            # Aplicar los filtros al dataframe
+            df_filtrado = df_prod.copy()
+            
+            # Aplicar el filtro del nombre del sitio si el usuario escribió algo
+            if busqueda_sitio_prod:
+                # Identificar la columna correcta ('Sitio' o 'Site Name')
+                col_sitio_prod = 'Sitio' if 'Sitio' in df_filtrado.columns else ('Site Name' if 'Site Name' in df_filtrado.columns else None)
                 
-                # NUEVO: Búsqueda flexible por nombre de sitio
-                busqueda_sitio_prod = st.text_input("🔍 Buscar por Nombre de Sitio", key="search_sitio_prod")
-                
-                col_f1, col_f2 = st.columns(2)
-                
-                with col_f1:
-                    meses = sorted(list(df_prod['Mes'].unique()))
-                    mes_sel = st.multiselect("📅 Filtrar por Mes", options=meses)
-                    
-                with col_f2:
-                    semanas = sorted(list(df_prod['Semana'].unique()))
-                    semana_sel = st.multiselect("📆 Filtrar por Semana", options=semanas)
-                
-                # Aplicar los filtros al dataframe
-                df_filtrado = df_prod.copy()
-                
-                # Aplicar el filtro del nombre del sitio si el usuario escribió algo
-                if busqueda_sitio_prod:
-                    # Identificar la columna correcta ('Sitio' o 'Site Name')
-                    col_sitio_prod = 'Sitio' if 'Sitio' in df_filtrado.columns else ('Site Name' if 'Site Name' in df_filtrado.columns else None)
-                    
-                    if col_sitio_prod:
-                        # Separar por palabras permite buscar fragmentos (ej: "bogota 01")
-                        for palabra in busqueda_sitio_prod.split():
-                            df_filtrado = df_filtrado[df_filtrado[col_sitio_prod].astype(str).str.contains(palabra, case=False, na=False)]
-                    else:
-                        st.warning("⚠️ No se encontró la columna de nombre de sitio en los datos.")
-
-                if mes_sel:
-                    df_filtrado = df_filtrado[df_filtrado['Mes'].isin(mes_sel)]
-                if semana_sel:
-                    df_filtrado = df_filtrado[df_filtrado['Semana'].isin(semana_sel)]
-                
-                st.success(f"✅ Mostrando {len(df_filtrado)} sitios en Producción según los filtros aplicados.")
-                
-                # ==========================================
-                # 3. TARJETAS DE MÉTRICAS (Usan datos filtrados)
-                # ==========================================
-                c1, c2, c3 = st.columns(3)
-                with c1: 
-                    render_tarjeta_metrica("Total Filtrados", len(df_filtrado), "#f0fff4", "#9ae6b4", "#22543d")
-                with c2: 
-                    ultimo_mes = df_filtrado['Mes'].max() if not df_filtrado.empty else "N/A"
-                    render_tarjeta_metrica("Último Mes Activo", ultimo_mes, "#ebf8ff", "#90cdf4", "#2b6cb0")
-                with c3: 
-                    regiones = df_filtrado['Region'].nunique() if 'Region' in df_filtrado.columns and not df_filtrado.empty else 0
-                    render_tarjeta_metrica("Regiones Activas", regiones, "#f8fafc", "#cbd5e1", "#0f172a")
-                
-                st.markdown("---")
-                # ==========================================
-                # 4. GRÁFICAS Y TABLA DE DETALLES
-                # ==========================================
-                if not df_filtrado.empty:
-                    st.subheader("📊 Tendencia de Integración a Producción")
-                    tab_mes, tab_sem = st.tabs(["📅 Comportamiento Mensual", "📆 Comportamiento Semanal"])
-                    
-                    # --- GRÁFICA MENSUAL ---
-                    with tab_mes:
-                        df_mes = df_filtrado.groupby('Mes').size().reset_index(name='Cantidad de Sitios')
-                        fig_mes = px.bar(
-                            df_mes, x='Mes', y='Cantidad de Sitios', 
-                            text_auto=True,
-                            color_discrete_sequence=["#2563eb"] 
-                        )
-                        
-                        fig_mes.update_traces(
-                            textfont_size=14, 
-                            textangle=0, 
-                            textposition="outside", 
-                            cliponaxis=False,
-                            marker_line_color='#1e3a8a', 
-                            marker_line_width=1.5,
-                            opacity=0.9
-                        )
-                        
-                        fig_mes.update_layout(
-                            xaxis_title="", 
-                            yaxis_title="Cantidad de Sitios",
-                            template="plotly_white", 
-                            plot_bgcolor='rgba(0,0,0,0)',
-                            paper_bgcolor='rgba(0,0,0,0)',
-                            font=dict(family="Arial, sans-serif", size=12, color="#475569"),
-                            hovermode="x unified",
-                            margin=dict(t=40, b=40, l=40, r=40)
-                        )
-                        
-                        fig_mes.update_xaxes(type='category', showgrid=False, tickangle=-45) 
-                        fig_mes.update_yaxes(showgrid=True, gridwidth=1, gridcolor='#e2e8f0', zeroline=False)
-                        fig_mes.update_traces(width=0.4 if len(df_mes) == 1 else 0.6)
-                        
-                        st.plotly_chart(fig_mes, use_container_width=True)
-                        
-                    # --- GRÁFICA SEMANAL ---
-                    with tab_sem:
-                        df_sem = df_filtrado.groupby('Semana').size().reset_index(name='Cantidad de Sitios')
-                        fig_sem = px.bar(
-                            df_sem, x='Semana', y='Cantidad de Sitios', 
-                            text_auto=True, 
-                            color_discrete_sequence=["#059669"] # Color verde
-                        )
-                        
-                        fig_sem.update_traces(
-                            textfont_size=14, 
-                            textangle=0, 
-                            textposition="outside", 
-                            cliponaxis=False,
-                            marker_line_color='#047857', # Borde verde más oscuro
-                            marker_line_width=1.5,
-                            opacity=0.9
-                        )
-                        
-                        fig_sem.update_layout(
-                            xaxis_title="", 
-                            yaxis_title="Cantidad de Sitios",
-                            template="plotly_white", 
-                            plot_bgcolor='rgba(0,0,0,0)',
-                            paper_bgcolor='rgba(0,0,0,0)',
-                            font=dict(family="Arial, sans-serif", size=12, color="#475569"),
-                            hovermode="x unified",
-                            margin=dict(t=40, b=40, l=40, r=40)
-                        )
-                        
-                        fig_sem.update_xaxes(type='category', showgrid=False, tickangle=-45)
-                        fig_sem.update_yaxes(showgrid=True, gridwidth=1, gridcolor='#e2e8f0', zeroline=False)
-                        fig_sem.update_traces(width=0.4 if len(df_sem) == 1 else 0.6)
-                        
-                        st.plotly_chart(fig_sem, use_container_width=True)
-                    
-                    # ------------------------------------------
-                    # RESTAURACIÓN DE LA TABLA DE SITIOS
-                    # ------------------------------------------
-                    st.markdown("### 📋 Detalle de Sitios")
-                    cols_ideales = ['Region', 'Sitio', 'Equipo RF', 'Semana', col_fecha, 'Estado']
-                    cols_mostrar = [c for c in cols_ideales if c in df_filtrado.columns]
-                    
-                    st.dataframe(df_filtrado[cols_mostrar], use_container_width=True, hide_index=True)
-                    
-                    csv_prod = df_filtrado.to_csv(index=False).encode('utf-8')
-                    st.download_button(
-                        label="📥 Descargar Reporte Filtrado (CSV)", 
-                        data=csv_prod, 
-                        file_name="sitios_produccion_filtrados.csv", 
-                        mime="text/csv"
-                    )
+                if col_sitio_prod:
+                    # Separar por palabras permite buscar fragmentos (ej: "bogota 01")
+                    for palabra in busqueda_sitio_prod.split():
+                        df_filtrado = df_filtrado[df_filtrado[col_sitio_prod].astype(str).str.contains(palabra, case=False, na=False)]
                 else:
-                    st.warning("⚠️ No hay sitios que coincidan con los filtros seleccionados.") 
+                    st.warning("⚠️ No se encontró la columna de nombre de sitio en los datos.")
+
+            if mes_sel:
+                df_filtrado = df_filtrado[df_filtrado['Mes'].isin(mes_sel)]
+            if semana_sel:
+                df_filtrado = df_filtrado[df_filtrado['Semana'].isin(semana_sel)]
+            
+            st.success(f"✅ Mostrando {len(df_filtrado)} sitios en Producción según los filtros aplicados.")
+            
+            # ==========================================
+            # 3. TARJETAS DE MÉTRICAS (Usan datos filtrados)
+            # ==========================================
+            c1, c2, c3 = st.columns(3)
+            with c1: 
+                render_tarjeta_metrica("Total Filtrados", len(df_filtrado), "#f0fff4", "#9ae6b4", "#22543d")
+            with c2: 
+                ultimo_mes = df_filtrado['Mes'].max() if not df_filtrado.empty else "N/A"
+                render_tarjeta_metrica("Último Mes Activo", ultimo_mes, "#ebf8ff", "#90cdf4", "#2b6cb0")
+            with c3: 
+                regiones = df_filtrado['Region'].nunique() if 'Region' in df_filtrado.columns and not df_filtrado.empty else 0
+                render_tarjeta_metrica("Regiones Activas", regiones, "#f8fafc", "#cbd5e1", "#0f172a")
+            
+            st.markdown("---")
+            # ==========================================
+            # 4. GRÁFICAS Y TABLA DE DETALLES
+            # ==========================================
+            if not df_filtrado.empty:
+                st.subheader("📊 Tendencia de Integración a Producción")
+                tab_mes, tab_sem = st.tabs(["📅 Comportamiento Mensual", "📆 Comportamiento Semanal"])
+                
+                # --- GRÁFICA MENSUAL ---
+                with tab_mes:
+                    df_mes = df_filtrado.groupby('Mes').size().reset_index(name='Cantidad de Sitios')
+                    fig_mes = px.bar(
+                        df_mes, x='Mes', y='Cantidad de Sitios', 
+                        text_auto=True,
+                        color_discrete_sequence=["#2563eb"] 
+                    )
                     
-        except Exception as e:
-            st.error(f"Hubo un problema al conectar con Google Sheets: {e}")   
+                    fig_mes.update_traces(
+                        textfont_size=14, 
+                        textangle=0, 
+                        textposition="outside", 
+                        cliponaxis=False,
+                        marker_line_color='#1e3a8a', 
+                        marker_line_width=1.5,
+                        opacity=0.9
+                    )
+                    
+                    fig_mes.update_layout(
+                        xaxis_title="", 
+                        yaxis_title="Cantidad de Sitios",
+                        template="plotly_white", 
+                        plot_bgcolor='rgba(0,0,0,0)',
+                        paper_bgcolor='rgba(0,0,0,0)',
+                        font=dict(family="Arial, sans-serif", size=12, color="#475569"),
+                        hovermode="x unified",
+                        margin=dict(t=40, b=40, l=40, r=40)
+                    )
+                    
+                    fig_mes.update_xaxes(type='category', showgrid=False, tickangle=-45) 
+                    fig_mes.update_yaxes(showgrid=True, gridwidth=1, gridcolor='#e2e8f0', zeroline=False)
+                    fig_mes.update_traces(width=0.4 if len(df_mes) == 1 else 0.6)
+                    
+                    st.plotly_chart(fig_mes, use_container_width=True)
+                    
+                # --- GRÁFICA SEMANAL ---
+                with tab_sem:
+                    df_sem = df_filtrado.groupby('Semana').size().reset_index(name='Cantidad de Sitios')
+                    fig_sem = px.bar(
+                        df_sem, x='Semana', y='Cantidad de Sitios', 
+                        text_auto=True, 
+                        color_discrete_sequence=["#059669"] # Color verde
+                    )
+                    
+                    fig_sem.update_traces(
+                        textfont_size=14, 
+                        textangle=0, 
+                        textposition="outside", 
+                        cliponaxis=False,
+                        marker_line_color='#047857', # Borde verde más oscuro
+                        marker_line_width=1.5,
+                        opacity=0.9
+                    )
+                    
+                    fig_sem.update_layout(
+                        xaxis_title="", 
+                        yaxis_title="Cantidad de Sitios",
+                        template="plotly_white", 
+                        plot_bgcolor='rgba(0,0,0,0)',
+                        paper_bgcolor='rgba(0,0,0,0)',
+                        font=dict(family="Arial, sans-serif", size=12, color="#475569"),
+                        hovermode="x unified",
+                        margin=dict(t=40, b=40, l=40, r=40)
+                    )
+                    
+                    fig_sem.update_xaxes(type='category', showgrid=False, tickangle=-45)
+                    fig_sem.update_yaxes(showgrid=True, gridwidth=1, gridcolor='#e2e8f0', zeroline=False)
+                    fig_sem.update_traces(width=0.4 if len(df_sem) == 1 else 0.6)
+                    
+                    st.plotly_chart(fig_sem, use_container_width=True)
+                
+                # ------------------------------------------
+                # RESTAURACIÓN DE LA TABLA DE SITIOS
+                # ------------------------------------------
+                st.markdown("### 📋 Detalle de Sitios")
+                cols_ideales = ['Region', 'Sitio', 'Equipo RF', 'Semana', col_fecha, 'Estado']
+                cols_mostrar = [c for c in cols_ideales if c in df_filtrado.columns]
+                
+                st.dataframe(df_filtrado[cols_mostrar], use_container_width=True, hide_index=True)
+                
+                csv_prod = df_filtrado.to_csv(index=False).encode('utf-8')
+                st.download_button(
+                    label="📥 Descargar Reporte Filtrado (CSV)", 
+                    data=csv_prod, 
+                    file_name="sitios_produccion_filtrados.csv", 
+                    mime="text/csv"
+                )
+            else:
+                st.warning("⚠️ No hay sitios que coincidan con los filtros seleccionados.") 
+                
+    except Exception as e:
+        st.error(f"Hubo un problema al cargar los datos de Producción: {e}")   
