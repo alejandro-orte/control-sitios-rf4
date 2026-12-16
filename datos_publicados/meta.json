@@ -1,0 +1,32 @@
+{
+ "archivos": {
+  "general": "general.xlsx",
+  "umbrella": "umbrella.xlsx",
+  "produccion": "produccion.xls"
+ },
+ "versiones": {
+  "general": "9720fe2b2b",
+  "umbrella": "e3a8fbd956",
+  "produccion": "1647b0b195"
+ },
+ "origen": {
+  "general": {
+   "archivo": "Control_Proyecto_modernización_W51.xlsx",
+   "modificado": "14/12/2026 15:30"
+  },
+  "umbrella": {
+   "archivo": "Recepción_Infraestructura_20261214193308.xlsx",
+   "modificado": "14/12/2026 14:41"
+  },
+  "produccion": {
+   "archivo": "PlanBSS14121433.xls",
+   "modificado": "14/12/2026 14:33"
+  }
+ },
+ "subidos": {
+  "general": "15/12/2026 21:48",
+  "umbrella": "15/12/2026 21:48",
+  "produccion": "15/12/2026 21:48"
+ },
+ "publicado": "15/12/2026 21:48"
+}
