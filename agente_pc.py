@@ -69,7 +69,7 @@ class GitHub:
         self.base = f"{cfg.get('api', 'https://api.github.com')}/repos/{cfg['repo']}"
 
     def _pedir(self, metodo, ruta, cuerpo=None, crudo=False, ref=True):
-        url = f"{self.base}/{ruta}"
+        url = f"{self.base}/{ruta}".rstrip("/")
         if ref and metodo == "GET" and ruta.startswith("contents/"):
             url += f"?ref={self.cfg['rama']}"
         datos = json.dumps(cuerpo).encode("utf-8") if cuerpo is not None else None
@@ -101,8 +101,15 @@ class GitHub:
     def asegurar_rama(self):
         if self._pedir("GET", f"git/ref/heads/{self.cfg['rama']}", ref=False):
             return
-        base = json.loads(self._pedir("GET", "", ref=False)).get("default_branch", "main")
-        sha = json.loads(self._pedir("GET", f"git/ref/heads/{base}", ref=False))["object"]["sha"]
+        info = self._pedir("GET", "", ref=False)
+        if info is None:
+            raise RuntimeError(f"GitHub no encuentra el repositorio «{self.cfg['repo']}». Revisa «repo» en "
+                               "agente_config.json y que el token tenga acceso a ese repositorio.")
+        base = json.loads(info).get("default_branch", "main")
+        ref = self._pedir("GET", f"git/ref/heads/{base}", ref=False)
+        if ref is None:
+            raise RuntimeError(f"No encontré la rama «{base}» en «{self.cfg['repo']}».")
+        sha = json.loads(ref)["object"]["sha"]
         self._pedir("POST", "git/refs", {"ref": f"refs/heads/{self.cfg['rama']}", "sha": sha})
         log(f"Creé la rama «{self.cfg['rama']}» en GitHub.")
 

@@ -286,7 +286,7 @@ def gh_cfg():
 
 
 def _gh(cfg, metodo, ruta, cuerpo=None, crudo=False):
-    url = f"{cfg['api']}/repos/{cfg['repo']}/{ruta}"
+    url = f"{cfg['api'].rstrip('/')}/repos/{cfg['repo'].strip().strip('/')}/{ruta}".rstrip("/")
     if metodo == "GET" and ruta.startswith("contents/"):
         url += f"?ref={cfg['rama']}"
     datos = json.dumps(cuerpo).encode("utf-8") if cuerpo is not None else None
@@ -341,8 +341,15 @@ def gh_escribir(cfg, ruta, datos: bytes, mensaje: str):
 def gh_asegurar_rama(cfg):
     if _gh(cfg, "GET", f"git/ref/heads/{cfg['rama']}"):
         return
-    base = json.loads(_gh(cfg, "GET", "")).get("default_branch", "main")
-    sha = json.loads(_gh(cfg, "GET", f"git/ref/heads/{base}"))["object"]["sha"]
+    info = _gh(cfg, "GET", "")
+    if info is None:
+        raise RuntimeError(f"GitHub no encuentra el repositorio «{cfg['repo']}». Revisa GITHUB_REPO en los "
+                           "Secrets y que el token tenga acceso a ese repositorio (Contents: Read and write).")
+    base = json.loads(info).get("default_branch", "main")
+    ref = _gh(cfg, "GET", f"git/ref/heads/{base}")
+    if ref is None:
+        raise RuntimeError(f"No encontré la rama «{base}» en «{cfg['repo']}».")
+    sha = json.loads(ref)["object"]["sha"]
     _gh(cfg, "POST", "git/refs", {"ref": f"refs/heads/{cfg['rama']}", "sha": sha})
 
 
